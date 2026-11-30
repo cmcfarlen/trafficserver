@@ -62,6 +62,66 @@ EThreadLoopHooks ethread_loop_hooks;
 int              loop_time_update_probability = 10;
 const ink_hrtime DELAY_FOR_RETRY              = HRTIME_MSECONDS(10);
 
+namespace
+{
+// Flush-cadence instrumentation; not for merge. Each thread sums locally and publishes once a second
+// through AtomicType::increment, which bypasses deferral so these do not land in the table being measured.
+struct CounterFlushStats {
+  ts::Metrics::Counter::AtomicType *turns;
+  ts::Metrics::Counter::AtomicType *flush_elapsed;
+  ts::Metrics::Counter::AtomicType *flush_sleep_only;
+  ts::Metrics::Counter::AtomicType *flush_every_turn;
+  ts::Metrics::Counter::AtomicType *skipped_pending;
+  ts::Metrics::Counter::AtomicType *slots;
+  ts::Metrics::Counter::AtomicType *adds;
+  ts::Metrics::Counter::AtomicType *overflows;
+
+  static CounterFlushStats const &
+  get()
+  {
+    static CounterFlushStats const stats{
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.turns"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.by_elapsed"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.by_sleep_only"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.by_every_turn"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.skipped_pending"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.slots"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.adds"),
+      ts::Metrics::Counter::createPtr("proxy.process.eventloop.counter_flush.overflows"),
+    };
+    return stats;
+  }
+};
+
+struct CounterFlushTally {
+  uint64_t turns = 0, flush_elapsed = 0, flush_sleep_only = 0, flush_every_turn = 0, skipped_pending = 0, slots = 0;
+
+  void
+  publish()
+  {
+    auto const &st = CounterFlushStats::get();
+    auto       *tc = ts::Metrics::thread_counters();
+
+    st.turns->increment(std::exchange(turns, 0));
+    st.flush_elapsed->increment(std::exchange(flush_elapsed, 0));
+    st.flush_sleep_only->increment(std::exchange(flush_sleep_only, 0));
+    st.flush_every_turn->increment(std::exchange(flush_every_turn, 0));
+    st.skipped_pending->increment(std::exchange(skipped_pending, 0));
+    st.slots->increment(std::exchange(slots, 0));
+    if (tc != nullptr) {
+      st.adds->increment(tc->take_adds());
+      st.overflows->increment(tc->take_overflows());
+    }
+  }
+};
+
+// ATS_COUNTER_FLUSH_EVERY_TURN=1 flushes at the end of every loop turn instead of on the interval.
+bool const counter_flush_every_turn = [] {
+  char const *v = getenv("ATS_COUNTER_FLUSH_EVERY_TURN");
+  return v != nullptr && v[0] == '1';
+}();
+} // namespace
+
 // To define a class inherits from Thread:
 //   1) Define an independent thread_local static member
 //   2) Override Thread::set_specific() and assign that member and call Thread::set_specific()
@@ -251,10 +311,13 @@ EThread::execute_regular()
 
   Metrics::Slice *current_slice{nullptr};
 
-  ink_hrtime const counter_flush_interval = HRTIME_MSECONDS(thread_deferred_counter_interval_ms);
-  ink_hrtime       last_counter_flush     = loop_start_time;
+  ink_hrtime const  counter_flush_interval = HRTIME_MSECONDS(thread_deferred_counter_interval_ms);
+  ink_hrtime        last_counter_flush     = loop_start_time;
+  CounterFlushTally flush_tally;
+  ink_hrtime        last_tally_publish = loop_start_time;
   if (counter_flush_interval > 0) {
     ts::Metrics::enable_thread_counter_deferral();
+    CounterFlushStats::get();
   }
 
   if (ethread_loop_hooks.start != nullptr) {
@@ -281,10 +344,30 @@ EThread::execute_regular()
     ink_hrtime sleep_time = get_sleep_time(statistics.event_time, current_slice);
 
     // Flush before a sleep that would outlast the interval too, so an idle thread's counters are current.
-    if (counter_flush_interval > 0 &&
-        (statistics.event_time - last_counter_flush >= counter_flush_interval || sleep_time >= counter_flush_interval)) {
-      ts::Metrics::flush_thread_counters();
-      last_counter_flush = statistics.event_time;
+    if (counter_flush_interval > 0) {
+      bool const   by_elapsed = statistics.event_time - last_counter_flush >= counter_flush_interval;
+      bool const   by_sleep   = sleep_time >= counter_flush_interval;
+      size_t const dirty      = ts::Metrics::thread_counters()->dirty_count();
+
+      ++flush_tally.turns;
+      if (counter_flush_every_turn || by_elapsed || by_sleep) {
+        if (counter_flush_every_turn) {
+          ++flush_tally.flush_every_turn;
+        } else if (by_elapsed) {
+          ++flush_tally.flush_elapsed;
+        } else {
+          ++flush_tally.flush_sleep_only;
+        }
+        flush_tally.slots += dirty;
+        ts::Metrics::flush_thread_counters();
+        last_counter_flush = statistics.event_time;
+      } else if (dirty > 0) {
+        ++flush_tally.skipped_pending;
+      }
+      if (statistics.event_time - last_tally_publish >= HRTIME_SECOND) {
+        flush_tally.publish();
+        last_tally_publish = statistics.event_time;
+      }
     }
 
     // drained the queue by this point
@@ -314,6 +397,9 @@ EThread::execute_regular()
     ethread_loop_hooks.stop();
   }
 
+  if (counter_flush_interval > 0) {
+    flush_tally.publish();
+  }
   ts::Metrics::disable_thread_counter_deferral();
 }
 

@@ -454,16 +454,36 @@ public:
         Slot &s = _slots[slot];
         if (s.metric == metric) {
           s.delta += val;
+          ++_adds;
           return true;
         }
         if (s.metric == nullptr) {
           s.metric               = metric;
           s.delta                = val;
           _dirty[_dirty_count++] = static_cast<uint16_t>(slot);
+          ++_adds;
           return true;
         }
       }
+      ++_overflows;
       return false;
+    }
+
+    // Instrumentation for the flush-cadence measurement; not for merge.
+    size_t
+    dirty_count() const
+    {
+      return _dirty_count;
+    }
+    uint64_t
+    take_adds()
+    {
+      return std::exchange(_adds, 0);
+    }
+    uint64_t
+    take_overflows()
+    {
+      return std::exchange(_overflows, 0);
     }
 
     /// Applies every pending sum to its shared atomic and empties the table.
@@ -489,6 +509,8 @@ public:
     std::array<Slot, SLOTS>     _slots{};
     std::array<uint16_t, SLOTS> _dirty{};
     size_t                      _dirty_count = 0;
+    uint64_t                    _adds        = 0;
+    uint64_t                    _overflows   = 0;
   };
 
   /// Defer counter increments made on the calling thread until flush_thread_counters().
@@ -500,6 +522,12 @@ public:
     if (_thread_counters != nullptr && _thread_counters->pending()) {
       _thread_counters->flush();
     }
+  }
+  /// The calling thread's deferred counter table, or nullptr if it increments directly.
+  static ThreadDeferredCounters *
+  thread_counters()
+  {
+    return _thread_counters;
   }
   /// Apply the calling thread's deferred increments and increment directly from now on.
   static void disable_thread_counter_deferral();
